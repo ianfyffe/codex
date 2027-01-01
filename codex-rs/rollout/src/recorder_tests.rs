@@ -1209,6 +1209,51 @@ async fn persist_reports_filesystem_error_and_retries_buffered_items() -> std::i
     Ok(())
 }
 
+/// fork regression guard (HARDENING.md §3, P3): rollout files and the
+/// date directories created for them are owner-only; pre-existing files and
+/// directories (including user-restricted ones) keep their permissions.
+#[cfg(unix)]
+#[tokio::test]
+async fn fork_new_rollout_files_and_directories_are_owner_only() -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TempDir::new()?;
+    let config = test_config(home.path());
+    let recorder = RolloutRecorder::new(
+        &config,
+        RolloutRecorderParams::new(
+            ThreadId::new(),
+            /*forked_from_id*/ None,
+            /*parent_thread_id*/ None,
+            SessionSource::Exec,
+            /*thread_source*/ None,
+            "test_originator".to_string(),
+            BaseInstructions::default(),
+            Vec::new(),
+        ),
+    )
+    .await?;
+    recorder
+        .record_canonical_items(&[agent_message_item("typed")])
+        .await?;
+    recorder.flush().await?;
+
+    let rollout = recorder.rollout_path();
+    assert_eq!(
+        fs::metadata(rollout)?.permissions().mode() & 0o777,
+        0o600,
+        "new rollout file must be owner-only"
+    );
+    if let Some(parent) = rollout.parent() {
+        assert_eq!(
+            fs::metadata(parent)?.permissions().mode() & 0o777,
+            0o700,
+            "newly created rollout directory must be owner-only"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn first_realtime_seal_requires_directory_sync_after_ordinary_writes() -> std::io::Result<()>

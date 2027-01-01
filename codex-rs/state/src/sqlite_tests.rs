@@ -611,6 +611,39 @@ async fn required_nfs_migration_preserves_runtime_data_and_backups_after_restart
     Ok(())
 }
 
+/// fork regression guard (HARDENING.md §3, P3): databases this process
+/// creates are owner-only from the first byte; pre-existing files keep
+/// their mode (upstream permission-preservation semantics).
+#[cfg(unix)]
+#[tokio::test]
+async fn fork_new_databases_are_owner_only_and_existing_ones_keep_their_mode(
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir()?;
+    let sqlite = SqliteConfig::new_for_testing(home.path().abs());
+    let path = sqlite.state_db_path();
+    assert!(!path.try_exists()?);
+
+    // A database created by this process is owner-only.
+    let pool = sqlite.open_read_write_pool(&path).await?;
+    pool.close().await;
+    assert_eq!(
+        std::fs::metadata(&path)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    // A pre-existing file keeps its mode — the fork must not strip bits.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+    let pool = sqlite.open_read_write_pool(&path).await?;
+    pool.close().await;
+    assert_eq!(
+        std::fs::metadata(&path)?.permissions().mode() & 0o777,
+        0o644
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn required_nfs_migration_refuses_active_wal_and_retries_after_close() -> anyhow::Result<()> {

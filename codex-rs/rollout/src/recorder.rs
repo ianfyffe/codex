@@ -1909,12 +1909,44 @@ fn open_log_file(path: &Path) -> std::io::Result<File> {
             path.display()
         )));
     };
+    // fork: rollout files hold full transcripts (prompts, diffs, tool output).
+    // Harden only what this call creates: date-directory ancestors that do
+    // not exist yet get 0700, and a newly created file gets 0600 through its
+    // fd (a symlink swap cannot redirect the chmod). Pre-existing files and
+    // directories — including user-restricted ones such as a deliberate 0300
+    // — keep their permissions, matching upstream semantics. Best effort
+    // throughout. See HARDENING.md §3 (P3).
+    #[cfg(unix)]
+    let mut new_directories = Vec::new();
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        for directory in parent.ancestors() {
+            if directory.try_exists()? {
+                break;
+            }
+            new_directories.push(directory.to_owned());
+        }
+    }
     fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for directory in &new_directories {
+            let _ = fs::set_permissions(directory, fs::Permissions::from_mode(0o700));
+        }
+    }
+    #[cfg(unix)]
+    let file_existed = path.try_exists()?;
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
         .create(true)
         .open(&path)?;
+    #[cfg(unix)]
+    if !file_existed {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
     if refresh_modified_time {
         refresh_rollout_modified_time(&file)?;
     }
