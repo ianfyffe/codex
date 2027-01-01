@@ -1296,7 +1296,10 @@ async fn run_ratatui_app(
     let workload_identity_selected = is_workload_identity_selected();
     color_eyre::install()?;
 
-    tooltips::announcement::prewarm(initial_config.http_client_factory());
+    // fork: removed the ungated announcement-tip prewarm (raw.githubusercontent.com
+    // GET on every TUI start, no config gate). The lookup falls back to local tips
+    // whenever the cache is empty — the same path as a failed/offline fetch.
+    // See HARDENING.md §2 (P2).
 
     // Forward panic reports through tracing so they appear in the UI status
     // line, but do not swallow the default/color-eyre panic handler.
