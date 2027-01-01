@@ -1,0 +1,153 @@
+From bde3c3643db48fc8e1397a7eba9f435c10a2d418 Mon Sep 17 00:00:00 2001
+From: ifyffe <ifyffe@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 15:43:07 -0500
+Subject: [PATCH 3/3] harden local store file permissions to owner-only (best
+ effort)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Audit (HARDENING.md §3, P3) found conversation content stored without
+permission hardening: rollout JSONL transcripts (full prompts/diffs/tool
+output), runtime SQLite databases (state, logs, thread_history, queue,
+goals, memories, turn_metadata, message_board — all opened via
+connect_read_write_pool), shell snapshots (which can contain exported env
+secret VALUES under the default policy), and attachments (pasted images,
+plans, goal objectives). With umask 022 these land 0644/0755.
+
+state/src/sqlite/private.rs already demonstrates the intended pattern
+(0700/0600, enforced) for the rollout-images DB; extend equivalent
+best-effort hardening to the remaining stores:
+
+- SQLite: 0600 on db + -wal/-shm after pool connect (covers pre-existing
+  files from upgrades)
+- rollouts: 0700 on the sessions dir, 0600 on the file after open
+- shell snapshots: 0600 file, 0700 parent dir
+- attachments: 0600 after the fs/writeFile RPC (no-op for remote app-server)
+
+All best-effort: failures ignored (read-only mounts, NFS, remote
+filesystems). Deliberately does NOT adopt private.rs's reject-if-not-
+private behavior — that would brick existing installations.
+
+Not covered (follow-ups): CODEX_HOME root dir creation site; legacy
+codex-login.log/codex-tui.log (append-only, no rotation).
+
+Audit ref: HARDENING.md §3 (P3).
+---
+ codex-rs/core/src/shell_snapshot.rs  | 14 ++++++++++++++
+ codex-rs/rollout/src/recorder.rs     | 13 +++++++++++++
+ codex-rs/state/src/sqlite.rs         | 17 +++++++++++++++++
+ codex-rs/tui/src/attachment_files.rs | 15 ++++++++++++++-
+ 4 files changed, 58 insertions(+), 1 deletion(-)
+
+diff --git a/codex-rs/core/src/shell_snapshot.rs b/codex-rs/core/src/shell_snapshot.rs
+index 39ef59e674..0fdfb1e6c5 100644
+--- a/codex-rs/core/src/shell_snapshot.rs
++++ b/codex-rs/core/src/shell_snapshot.rs
+@@ -583,6 +583,20 @@ async fn write_shell_snapshot(
+         .await
+         .with_context(|| format!("Failed to write snapshot to {snapshot_path}"))?;
+ 
++    // fork: snapshots can contain exported environment values (API keys,
++    // tokens); owner-only file + dir, best effort. See HARDENING.md §3 (P3).
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        let _ = std::fs::set_permissions(
++            output_path,
++            std::fs::Permissions::from_mode(0o600),
++        );
++        if let Some(parent) = output_path.parent() {
++            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
++        }
++    }
++
+     Ok(credentials)
+ }
+ 
+diff --git a/codex-rs/rollout/src/recorder.rs b/codex-rs/rollout/src/recorder.rs
+index a496e5db81..b66d41df96 100644
+--- a/codex-rs/rollout/src/recorder.rs
++++ b/codex-rs/rollout/src/recorder.rs
+@@ -1910,11 +1910,24 @@ fn open_log_file(path: &Path) -> std::io::Result<File> {
+         )));
+     };
+     fs::create_dir_all(parent)?;
++    // fork: rollout files hold full transcripts (prompts, diffs, tool output);
++    // owner-only dir + file, best effort, for new and pre-existing files.
++    // See HARDENING.md §3 (P3).
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
++    }
+     let mut file = std::fs::OpenOptions::new()
+         .read(true)
+         .append(true)
+         .create(true)
+         .open(&path)?;
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
++    }
+     if refresh_modified_time {
+         refresh_rollout_modified_time(&file)?;
+     }
+diff --git a/codex-rs/state/src/sqlite.rs b/codex-rs/state/src/sqlite.rs
+index 9ec307a040..83159c7454 100644
+--- a/codex-rs/state/src/sqlite.rs
++++ b/codex-rs/state/src/sqlite.rs
+@@ -616,6 +616,23 @@ impl SqliteConfig {
+                 .map_err(anyhow::Error::from)
+         };
+         let pool = retry_on_busy(connect).await?;
++        // fork: best-effort owner-only permissions on the database file and its
++        // WAL/SHM sidecars. Runtime databases can hold conversation content
++        // (prompts, diffs, tool output). Covers newly created AND pre-existing
++        // files (upgrades); failures are ignored (read-only mounts, NFS,
++        // remote filesystems). See HARDENING.md §3 (P3).
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            for suffix in ["", "-wal", "-shm"] {
++                let mut candidate = std::ffi::OsString::from(path.as_os_str());
++                candidate.push(suffix);
++                let _ = std::fs::set_permissions(
++                    std::path::Path::new(&candidate),
++                    std::fs::Permissions::from_mode(0o600),
++                );
++            }
++        }
+         let validation_result = self
+             .quick_check_manager
+             .quick_check_once(
+diff --git a/codex-rs/tui/src/attachment_files.rs b/codex-rs/tui/src/attachment_files.rs
+index 70bd73ef95..2c0c27b3e5 100644
+--- a/codex-rs/tui/src/attachment_files.rs
++++ b/codex-rs/tui/src/attachment_files.rs
+@@ -36,7 +36,20 @@ pub(crate) async fn write_attachment(
+         .fs_write_file_path(&path, bytes)
+         .await
+         .map_err(|err| anyhow::anyhow!("{err}"))
+-        .with_context(|| format!("Could not write attachment {path}"))
++        .with_context(|| format!("Could not write attachment {path}"))?;
++    // fork: attachments (pasted images, plans, goal objectives) are owner-only
++    // content; the fs/writeFile RPC creates files with default permissions.
++    // Best effort: silently no-ops when the app-server hosts the file remotely.
++    // See HARDENING.md §3 (P3).
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        let _ = std::fs::set_permissions(
++            std::path::Path::new(path.as_str()),
++            std::fs::Permissions::from_mode(0o600),
++        );
++    }
++    Ok(())
+ }
+ 
+ pub(crate) async fn write_approved_plan(
+-- 
+2.98.0
+
