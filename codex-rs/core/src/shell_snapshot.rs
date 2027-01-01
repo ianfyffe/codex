@@ -573,15 +573,52 @@ async fn write_shell_snapshot(
 
     if let Some(parent) = output_path.parent() {
         let parent_display = parent.display();
+        // fork: harden the parent dir only when this call creates it; an
+        // existing dir keeps its permissions (upstream semantics).
+        // See HARDENING.md §3 (P3).
+        #[cfg(unix)]
+        let parent_created = !parent.as_path().try_exists().unwrap_or(true);
         fs::create_dir_all(&parent)
             .await
             .with_context(|| format!("Failed to create snapshot parent {parent_display}"))?;
+        #[cfg(unix)]
+        if parent_created {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                parent.as_path(),
+                std::fs::Permissions::from_mode(0o700),
+            );
+        }
     }
 
     let snapshot_path = output_path.display();
-    fs::write(output_path, snapshot)
-        .await
-        .with_context(|| format!("Failed to write snapshot to {snapshot_path}"))?;
+    // fork: snapshots can contain exported environment values (API keys,
+    // tokens). Create the file owner-only atomically: the mode applies at
+    // creation, so there is no write-then-chmod window for another local
+    // user to read secrets through, and a pre-existing file keeps its mode
+    // (upstream semantics). Non-unix platforms keep default permissions.
+    // See HARDENING.md §3 (P3).
+    #[cfg(unix)]
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(output_path)
+            .await
+            .with_context(|| format!("Failed to write snapshot to {snapshot_path}"))?;
+        file.write_all(snapshot.as_bytes())
+            .await
+            .with_context(|| format!("Failed to write snapshot to {snapshot_path}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(output_path, snapshot)
+            .await
+            .with_context(|| format!("Failed to write snapshot to {snapshot_path}"))?;
+    }
 
     Ok(credentials)
 }
