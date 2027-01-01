@@ -70,6 +70,12 @@ as the user that owns `~/.cargo` (the build needs the pinned toolchain;
 
 ## Ground rules
 
+- **Keep the fork public.** Flipping a public fork to private wedges the repo
+  in GitHub's migration limbo ("moving to a newer, better home") — known bug,
+  recovery anywhere from minutes to 4+ days/support tickets (community
+  discussions #207992, #191107, #211698). Cost us a zombie repo and a name
+  squatter on 2027-01-01. The delta being public is acceptable: the review
+  log is the point.
 - Builds are always `--locked` (committed `Cargo.lock`); no dependency drift.
 - No force-pushes to `main`; bumps land via PR.
 - Config-level customizations (model providers, analytics off, profiles) do
