@@ -69,7 +69,7 @@ async fn statsig_bootstrap_uses_chatgpt_auth_and_unwraps_evaluations() -> Result
         .and(header("authorization", "Bearer test-token"))
         .and(header("chatgpt-account-id", "test-account"))
         .and(body_json(serde_json::json!({
-            "target_app": "PUBLIC-EVERYTHING-LEAKS-codex-cli",
+            "target_app": "codex-cli",
             "stable_id": "test-install",
             "app_version": "1.0",
             "locale": "en-US",
@@ -92,7 +92,7 @@ async fn statsig_bootstrap_uses_chatgpt_auth_and_unwraps_evaluations() -> Result
     .with_chatgpt_account_id("test-account");
     let values = client
         .statsig_bootstrap(&crate::StatsigBootstrapContext {
-            target_app: "PUBLIC-EVERYTHING-LEAKS-codex-cli",
+            target_app: "codex-cli",
             stable_id: "test-install".into(),
             app_version: "1.0".into(),
             locale: Some("en-US".into()),

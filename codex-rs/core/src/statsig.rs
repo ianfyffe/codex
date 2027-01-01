@@ -125,7 +125,7 @@ impl Config {
             self.chatgpt_base_url.clone(),
             sdk_key,
             StatsigBootstrapContext {
-                target_app: "PUBLIC-EVERYTHING-LEAKS-codex-cli",
+                target_app: "codex-cli",
                 stable_id,
                 app_version: env!("CARGO_PKG_VERSION").into(),
                 locale: sys_locale::get_locale(),
