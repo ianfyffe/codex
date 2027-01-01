@@ -46,6 +46,15 @@ git worktree add --detach "$wt" "$upstream_tag"
   done
   echo "Applied ${#patches[@]} patch(es)."
 
+  # Sync Cargo.lock workspace versions: upstream release tags bump versions in
+  # Cargo.toml at tag time but ship the lock file recording the pre-bump
+  # "0.0.0" dev versions, so `cargo build --locked` (used by fork-release.yml)
+  # fails on a pristine tag tree. `cargo metadata` applies the minimal
+  # mechanical sync (workspace member versions only); the release commit
+  # includes it so CI stays --locked without a persistent fork patch.
+  # Runs from codex-rs/ where rust-toolchain.toml pins the toolchain.
+  (cd codex-rs && cargo metadata --format-version 1 >/dev/null)
+
   for f in "${overlay_files[@]}"; do
     mkdir -p "$(dirname "$f")"
     cp "$repo_root/$f" "$f"
