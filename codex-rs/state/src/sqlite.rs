@@ -64,6 +64,41 @@ enum RecoveryMode {
     Unavailable,
 }
 
+/// fork: create a database file owner-only before SQLite opens it. An
+/// empty file is a valid empty SQLite database, and the -wal/-shm/-journal
+/// sidecars inherit the database's mode, so this is the race-free way to
+/// guarantee owner-only from the first byte. Best effort: a failure here
+/// is harmless (SQLite still creates the file, at default permissions,
+/// and the post-connect harden retries the chmod).
+/// See HARDENING.md §3 (P3).
+#[cfg(unix)]
+fn create_sqlite_database_owner_only(path: &Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path);
+}
+
+/// fork: best-effort owner-only chmod on a freshly created database and
+/// its sidecars. Only ever called for files created (or rebuilt) by this
+/// process; pre-existing files keep their upstream permissions — the NFS
+/// migration contract preserves source modes and this fork must not
+/// silently strip group/other bits. See HARDENING.md §3 (P3).
+#[cfg(unix)]
+fn harden_new_sqlite_database(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut candidate = std::ffi::OsString::from(path.as_os_str());
+        candidate.push(suffix);
+        let _ = std::fs::set_permissions(
+            std::path::Path::new(&candidate),
+            std::fs::Permissions::from_mode(0o600),
+        );
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RuntimeDbSpec {
     label: &'static str,
@@ -615,7 +650,22 @@ impl SqliteConfig {
                 .await
                 .map_err(anyhow::Error::from)
         };
+        // fork: owner-only databases for files this call creates (clean
+        // installs); pre-existing files keep their upstream permissions
+        // (the NFS migration contract prompts before changing modes, and
+        // this fork must not silently strip group/other bits).
+        // See HARDENING.md §3 (P3).
+        #[cfg(unix)]
+        let created_here = !path.try_exists().unwrap_or(true);
+        #[cfg(unix)]
+        if created_here {
+            create_sqlite_database_owner_only(path);
+        }
         let pool = retry_on_busy(connect).await?;
+        #[cfg(unix)]
+        if created_here {
+            harden_new_sqlite_database(path);
+        }
         let validation_result = self
             .quick_check_manager
             .quick_check_once(
@@ -645,7 +695,14 @@ impl SqliteConfig {
                     );
                 }
 
-                return retry_on_busy(connect).await;
+                // fork: the rebuild creates a fresh database file; create and
+                // harden it owner-only exactly like a clean-install database.
+                #[cfg(unix)]
+                create_sqlite_database_owner_only(path);
+                let rebuilt = retry_on_busy(connect).await?;
+                #[cfg(unix)]
+                harden_new_sqlite_database(path);
+                return Ok(rebuilt);
             }
         }
 
