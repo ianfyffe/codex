@@ -185,6 +185,10 @@ pub(crate) mod announcement {
     const CURRENT_OS: TargetOs = TargetOs::current();
 
     /// Prewarm the cache of the announcement tip.
+    /// fork: unreachable since the startup prewarm call was removed (ungated
+    /// egress). Kept intact with allow(dead_code) so the fetch can be re-gated
+    /// behind a config key later; the lookup path tolerates the empty cache.
+    #[allow(dead_code)]
     pub(crate) fn prewarm(http_client_factory: HttpClientFactory) {
         if ANNOUNCEMENT_TIP.get().is_some() {
             return;
