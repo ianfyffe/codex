@@ -56,9 +56,9 @@ git worktree add --detach "$wt" "$upstream_tag"
   # Runs from codex-rs/ where rust-toolchain.toml pins the toolchain.
   (cd codex-rs && cargo metadata --format-version 1 >/dev/null)
 
-  # Drop upstream workflows from the tagged tree; only our release workflow
-  # runs on fork tags.
-  rm -rf .github/workflows
+  # Drop upstream workflows and Dependabot config from the tagged tree; only
+  # our release workflow runs on fork tags.
+  rm -rf .github/workflows .github/dependabot.yaml
   for f in "${overlay_files[@]}"; do
     mkdir -p "$(dirname "$f")"
     cp "$repo_root/$f" "$f"
