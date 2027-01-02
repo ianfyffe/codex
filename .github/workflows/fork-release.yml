@@ -1,0 +1,93 @@
+name: fork-release
+
+# Builds reviewed releases: tag tree = upstream release + fork-patches + scaffolding.
+# Tag-triggered ONLY — macOS minutes bill 10x on private repos.
+on:
+  push:
+    tags:
+      - "rust-v*-nw.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  attestations: write
+  id-token: write
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            musl: true
+          - target: aarch64-apple-darwin
+            runner: macos-14
+          # Self-hosted review machine (register per FORK.md, label: codex-builder)
+          - target: aarch64-unknown-linux-gnu
+            runner: [self-hosted, codex-builder]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
+      - name: Show pinned toolchain (installs if missing)
+        working-directory: codex-rs
+        run: rustup show
+
+      - name: Install musl build tools
+        if: matrix.musl
+        run: bash .github/scripts/install-musl-build-tools.sh
+
+      - name: Add target
+        working-directory: codex-rs
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Build (locked, pinned toolchain)
+        working-directory: codex-rs
+        run: cargo build --locked --release --target ${{ matrix.target }} -p codex-cli
+
+      - name: Package + checksum
+        run: |
+          mkdir -p dist
+          cp "codex-rs/target/${{ matrix.target }}/release/codex" dist/codex
+          tar czf "codex-${{ matrix.target }}.tar.gz" -C dist codex
+          (cd dist && sha256sum codex > "../codex-${{ matrix.target }}.tar.gz.sha256.inner")
+          # checksum of the archive itself, named for simple verification
+          sha256sum "codex-${{ matrix.target }}.tar.gz" > "codex-${{ matrix.target }}.tar.gz.sha256"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: codex-${{ matrix.target }}.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codex-${{ matrix.target }}
+          path: |
+            codex-${{ matrix.target }}.tar.gz
+            codex-${{ matrix.target }}.tar.gz.sha256
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: codex-*
+          merge-multiple: true
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base="${GITHUB_REF_NAME%-nw.*}"
+          gh release create "$GITHUB_REF_NAME" \
+            --title "codex $GITHUB_REF_NAME" \
+            --notes "Reviewed fork release. Upstream base: ${base}. Delta: see PATCHES.md at this tag. Verify with: gh attestation verify codex-<target>.tar.gz -R ${GITHUB_REPOSITORY}" \
+            codex-*.tar.gz codex-*.tar.gz.sha256

@@ -1,0 +1,413 @@
+From 4f1b22e0d2ce2e28eacce47f6001e52610cf5c67 Mon Sep 17 00:00:00 2001
+From: ifyffe <ifyffe@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 15:43:07 -0500
+Subject: [PATCH 3/3] harden locally created stores to owner-only
+ (creation-time, best effort)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Reworked after adversarial review (2027-01-01): the first version chmodded
+every store on every open, which (a) broke codex-state's NFS-migration test
+by overriding upstream's deliberate permission preservation, (b) left race
+windows (write-then-chmod) on secret-bearing shell snapshots, (c) skipped
+hardening for corruption-recovery rebuilds, and (d) chmodded app-server-side
+paths from the TUI host (a no-op for remote hosts; could hit an unrelated
+local file by coincidence).
+
+Policy (fork decision, keeps upstream semantics): harden only files and
+directories this process creates; never modify pre-existing files. Upstream's
+NFS migration prompts before changing permissions and preserves source
+modes; this fork must not silently strip group/other bits.
+
+- sqlite: create new database files owner-only before SQLite opens them
+  (atomic create_new + mode 0600; -wal/-shm/-journal sidecars inherit the
+  database's mode), and harden corruption-recovery rebuilds the same way.
+  Pre-existing files keep their mode, so the NFS-migration preservation test
+  passes unchanged.
+- rollouts: date-directory ancestors created by this call get 0700; newly
+  created files get 0600 through their fd (symlink-swap safe). Existing
+  directories — including user-restricted 0300 ones — untouched.
+- shell snapshots: file created atomically at 0600 (mode at open: no
+  write-then-chmod window); parent dir 0700 only when this call creates it.
+- attachments: hardening gated to in-process app-server handles; remote and
+  cloud hosts keep their own permissions. Attachment dirs 0700 at creation.
+
+Regression tests added for the sqlite and rollout stores (new files
+owner-only; pre-existing files untouched). Best effort throughout: failures
+are ignored (read-only mounts, NFS, remote filesystems). Residuals (see
+PATCHES.md): pre-existing files keep their mode by policy; remote/cloud
+attachments unhardened; macOS ACLs not addressed; historical rollouts
+predate this patch (manual sweep option in HARDENING.md §6).
+
+Audit ref: HARDENING.md §3 (P3); adversarial review findings M1-M5.
+---
+ codex-rs/core/src/shell_snapshot.rs    | 43 +++++++++++++++++--
+ codex-rs/rollout/src/recorder.rs       | 32 ++++++++++++++
+ codex-rs/rollout/src/recorder_tests.rs | 45 ++++++++++++++++++++
+ codex-rs/state/src/sqlite.rs           | 59 +++++++++++++++++++++++++-
+ codex-rs/state/src/sqlite_tests.rs     | 33 ++++++++++++++
+ codex-rs/tui/src/attachment_files.rs   | 39 ++++++++++++++++-
+ 6 files changed, 246 insertions(+), 5 deletions(-)
+
+diff --git a/codex-rs/core/src/shell_snapshot.rs b/codex-rs/core/src/shell_snapshot.rs
+index 39ef59e674..7ae7b08cab 100644
+--- a/codex-rs/core/src/shell_snapshot.rs
++++ b/codex-rs/core/src/shell_snapshot.rs
+@@ -573,15 +573,52 @@ async fn write_shell_snapshot(
+ 
+     if let Some(parent) = output_path.parent() {
+         let parent_display = parent.display();
++        // fork: harden the parent dir only when this call creates it; an
++        // existing dir keeps its permissions (upstream semantics).
++        // See HARDENING.md §3 (P3).
++        #[cfg(unix)]
++        let parent_created = !parent.as_path().try_exists().unwrap_or(true);
+         fs::create_dir_all(&parent)
+             .await
+             .with_context(|| format!("Failed to create snapshot parent {parent_display}"))?;
++        #[cfg(unix)]
++        if parent_created {
++            use std::os::unix::fs::PermissionsExt;
++            let _ = std::fs::set_permissions(
++                parent.as_path(),
++                std::fs::Permissions::from_mode(0o700),
++            );
++        }
+     }
+ 
+     let snapshot_path = output_path.display();
+-    fs::write(output_path, snapshot)
+-        .await
+-        .with_context(|| format!("Failed to write snapshot to {snapshot_path}"))?;
++    // fork: snapshots can contain exported environment values (API keys,
++    // tokens). Create the file owner-only atomically: the mode applies at
++    // creation, so there is no write-then-chmod window for another local
++    // user to read secrets through, and a pre-existing file keeps its mode
++    // (upstream semantics). Non-unix platforms keep default permissions.
++    // See HARDENING.md §3 (P3).
++    #[cfg(unix)]
++    {
++        use tokio::io::AsyncWriteExt;
++        let mut file = fs::OpenOptions::new()
++            .write(true)
++            .create(true)
++            .truncate(true)
++            .mode(0o600)
++            .open(output_path)
++            .await
++            .with_context(|| format!("Failed to write snapshot to {snapshot_path}"))?;
++        file.write_all(snapshot.as_bytes())
++            .await
++            .with_context(|| format!("Failed to write snapshot to {snapshot_path}"))?;
++    }
++    #[cfg(not(unix))]
++    {
++        fs::write(output_path, snapshot)
++            .await
++            .with_context(|| format!("Failed to write snapshot to {snapshot_path}"))?;
++    }
+ 
+     Ok(credentials)
+ }
+diff --git a/codex-rs/rollout/src/recorder.rs b/codex-rs/rollout/src/recorder.rs
+index a496e5db81..86e5cac1d3 100644
+--- a/codex-rs/rollout/src/recorder.rs
++++ b/codex-rs/rollout/src/recorder.rs
+@@ -1909,12 +1909,44 @@ fn open_log_file(path: &Path) -> std::io::Result<File> {
+             path.display()
+         )));
+     };
++    // fork: rollout files hold full transcripts (prompts, diffs, tool output).
++    // Harden only what this call creates: date-directory ancestors that do
++    // not exist yet get 0700, and a newly created file gets 0600 through its
++    // fd (a symlink swap cannot redirect the chmod). Pre-existing files and
++    // directories — including user-restricted ones such as a deliberate 0300
++    // — keep their permissions, matching upstream semantics. Best effort
++    // throughout. See HARDENING.md §3 (P3).
++    #[cfg(unix)]
++    let mut new_directories = Vec::new();
++    #[cfg(unix)]
++    if let Some(parent) = path.parent() {
++        for directory in parent.ancestors() {
++            if directory.try_exists()? {
++                break;
++            }
++            new_directories.push(directory.to_owned());
++        }
++    }
+     fs::create_dir_all(parent)?;
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        for directory in &new_directories {
++            let _ = fs::set_permissions(directory, fs::Permissions::from_mode(0o700));
++        }
++    }
++    #[cfg(unix)]
++    let file_existed = path.try_exists()?;
+     let mut file = std::fs::OpenOptions::new()
+         .read(true)
+         .append(true)
+         .create(true)
+         .open(&path)?;
++    #[cfg(unix)]
++    if !file_existed {
++        use std::os::unix::fs::PermissionsExt;
++        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
++    }
+     if refresh_modified_time {
+         refresh_rollout_modified_time(&file)?;
+     }
+diff --git a/codex-rs/rollout/src/recorder_tests.rs b/codex-rs/rollout/src/recorder_tests.rs
+index 65605ac4f8..f20ad39d33 100644
+--- a/codex-rs/rollout/src/recorder_tests.rs
++++ b/codex-rs/rollout/src/recorder_tests.rs
+@@ -1209,6 +1209,51 @@ async fn persist_reports_filesystem_error_and_retries_buffered_items() -> std::i
+     Ok(())
+ }
+ 
++/// fork regression guard (HARDENING.md §3, P3): rollout files and the
++/// date directories created for them are owner-only; pre-existing files and
++/// directories (including user-restricted ones) keep their permissions.
++#[cfg(unix)]
++#[tokio::test]
++async fn fork_new_rollout_files_and_directories_are_owner_only() -> std::io::Result<()> {
++    use std::os::unix::fs::PermissionsExt;
++
++    let home = TempDir::new()?;
++    let config = test_config(home.path());
++    let recorder = RolloutRecorder::new(
++        &config,
++        RolloutRecorderParams::new(
++            ThreadId::new(),
++            /*forked_from_id*/ None,
++            /*parent_thread_id*/ None,
++            SessionSource::Exec,
++            /*thread_source*/ None,
++            "test_originator".to_string(),
++            BaseInstructions::default(),
++            Vec::new(),
++        ),
++    )
++    .await?;
++    recorder
++        .record_canonical_items(&[agent_message_item("typed")])
++        .await?;
++    recorder.flush().await?;
++
++    let rollout = recorder.rollout_path();
++    assert_eq!(
++        fs::metadata(rollout)?.permissions().mode() & 0o777,
++        0o600,
++        "new rollout file must be owner-only"
++    );
++    if let Some(parent) = rollout.parent() {
++        assert_eq!(
++            fs::metadata(parent)?.permissions().mode() & 0o777,
++            0o700,
++            "newly created rollout directory must be owner-only"
++        );
++    }
++    Ok(())
++}
++
+ #[cfg(unix)]
+ #[tokio::test]
+ async fn first_realtime_seal_requires_directory_sync_after_ordinary_writes() -> std::io::Result<()>
+diff --git a/codex-rs/state/src/sqlite.rs b/codex-rs/state/src/sqlite.rs
+index 9ec307a040..1aa28012e6 100644
+--- a/codex-rs/state/src/sqlite.rs
++++ b/codex-rs/state/src/sqlite.rs
+@@ -64,6 +64,41 @@ enum RecoveryMode {
+     Unavailable,
+ }
+ 
++/// fork: create a database file owner-only before SQLite opens it. An
++/// empty file is a valid empty SQLite database, and the -wal/-shm/-journal
++/// sidecars inherit the database's mode, so this is the race-free way to
++/// guarantee owner-only from the first byte. Best effort: a failure here
++/// is harmless (SQLite still creates the file, at default permissions,
++/// and the post-connect harden retries the chmod).
++/// See HARDENING.md §3 (P3).
++#[cfg(unix)]
++fn create_sqlite_database_owner_only(path: &Path) {
++    use std::os::unix::fs::OpenOptionsExt;
++    let _ = std::fs::OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .mode(0o600)
++        .open(path);
++}
++
++/// fork: best-effort owner-only chmod on a freshly created database and
++/// its sidecars. Only ever called for files created (or rebuilt) by this
++/// process; pre-existing files keep their upstream permissions — the NFS
++/// migration contract preserves source modes and this fork must not
++/// silently strip group/other bits. See HARDENING.md §3 (P3).
++#[cfg(unix)]
++fn harden_new_sqlite_database(path: &Path) {
++    use std::os::unix::fs::PermissionsExt;
++    for suffix in ["", "-wal", "-shm"] {
++        let mut candidate = std::ffi::OsString::from(path.as_os_str());
++        candidate.push(suffix);
++        let _ = std::fs::set_permissions(
++            std::path::Path::new(&candidate),
++            std::fs::Permissions::from_mode(0o600),
++        );
++    }
++}
++
+ #[derive(Clone, Copy)]
+ struct RuntimeDbSpec {
+     label: &'static str,
+@@ -615,7 +650,22 @@ impl SqliteConfig {
+                 .await
+                 .map_err(anyhow::Error::from)
+         };
++        // fork: owner-only databases for files this call creates (clean
++        // installs); pre-existing files keep their upstream permissions
++        // (the NFS migration contract prompts before changing modes, and
++        // this fork must not silently strip group/other bits).
++        // See HARDENING.md §3 (P3).
++        #[cfg(unix)]
++        let created_here = !path.try_exists().unwrap_or(true);
++        #[cfg(unix)]
++        if created_here {
++            create_sqlite_database_owner_only(path);
++        }
+         let pool = retry_on_busy(connect).await?;
++        #[cfg(unix)]
++        if created_here {
++            harden_new_sqlite_database(path);
++        }
+         let validation_result = self
+             .quick_check_manager
+             .quick_check_once(
+@@ -645,7 +695,14 @@ impl SqliteConfig {
+                     );
+                 }
+ 
+-                return retry_on_busy(connect).await;
++                // fork: the rebuild creates a fresh database file; create and
++                // harden it owner-only exactly like a clean-install database.
++                #[cfg(unix)]
++                create_sqlite_database_owner_only(path);
++                let rebuilt = retry_on_busy(connect).await?;
++                #[cfg(unix)]
++                harden_new_sqlite_database(path);
++                return Ok(rebuilt);
+             }
+         }
+ 
+diff --git a/codex-rs/state/src/sqlite_tests.rs b/codex-rs/state/src/sqlite_tests.rs
+index 93b8b78889..5297b9d5f5 100644
+--- a/codex-rs/state/src/sqlite_tests.rs
++++ b/codex-rs/state/src/sqlite_tests.rs
+@@ -611,6 +611,39 @@ async fn required_nfs_migration_preserves_runtime_data_and_backups_after_restart
+     Ok(())
+ }
+ 
++/// fork regression guard (HARDENING.md §3, P3): databases this process
++/// creates are owner-only from the first byte; pre-existing files keep
++/// their mode (upstream permission-preservation semantics).
++#[cfg(unix)]
++#[tokio::test]
++async fn fork_new_databases_are_owner_only_and_existing_ones_keep_their_mode(
++) -> anyhow::Result<()> {
++    use std::os::unix::fs::PermissionsExt;
++
++    let home = tempfile::tempdir()?;
++    let sqlite = SqliteConfig::new_for_testing(home.path().abs());
++    let path = sqlite.state_db_path();
++    assert!(!path.try_exists()?);
++
++    // A database created by this process is owner-only.
++    let pool = sqlite.open_read_write_pool(&path).await?;
++    pool.close().await;
++    assert_eq!(
++        std::fs::metadata(&path)?.permissions().mode() & 0o777,
++        0o600
++    );
++
++    // A pre-existing file keeps its mode — the fork must not strip bits.
++    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
++    let pool = sqlite.open_read_write_pool(&path).await?;
++    pool.close().await;
++    assert_eq!(
++        std::fs::metadata(&path)?.permissions().mode() & 0o777,
++        0o644
++    );
++    Ok(())
++}
++
+ #[cfg(unix)]
+ #[tokio::test]
+ async fn required_nfs_migration_refuses_active_wal_and_retries_after_close() -> anyhow::Result<()> {
+diff --git a/codex-rs/tui/src/attachment_files.rs b/codex-rs/tui/src/attachment_files.rs
+index 70bd73ef95..60312780c2 100644
+--- a/codex-rs/tui/src/attachment_files.rs
++++ b/codex-rs/tui/src/attachment_files.rs
+@@ -4,6 +4,7 @@ use crate::app_server_session::AppServerSession;
+ use anyhow::Context;
+ use anyhow::Result;
+ use codex_app_server_client::AppServerPath;
++use codex_app_server_client::AppServerRequestHandle;
+ use uuid::Uuid;
+ 
+ pub(crate) const ATTACHMENT_DIR: &str = "attachments";
+@@ -23,6 +24,24 @@ pub(crate) async fn create_attachment_dir(
+         .await
+         .map_err(|err| anyhow::anyhow!("{err}"))
+         .with_context(|| format!("Could not create attachment directory {path}"))?;
++    // fork: attachments (pasted images, plans, goal objectives) are
++    // owner-only content; the directory RPC creates them at default
++    // permissions. Harden only when the app-server runs in this process:
++    // for remote or cloud hosts the path is server-side, so a local chmod
++    // would be a no-op at best, or hit an unrelated local file at worst.
++    // Those hosts keep their own permissions (documented residual).
++    // Best effort. See HARDENING.md §3 (P3).
++    #[cfg(unix)]
++    if matches!(
++        app_server.request_handle(),
++        AppServerRequestHandle::InProcess(_)
++    ) {
++        use std::os::unix::fs::PermissionsExt;
++        let _ = std::fs::set_permissions(
++            std::path::Path::new(path.as_str()),
++            std::fs::Permissions::from_mode(0o700),
++        );
++    }
+     Ok(path)
+ }
+ 
+@@ -36,7 +55,25 @@ pub(crate) async fn write_attachment(
+         .fs_write_file_path(&path, bytes)
+         .await
+         .map_err(|err| anyhow::anyhow!("{err}"))
+-        .with_context(|| format!("Could not write attachment {path}"))
++        .with_context(|| format!("Could not write attachment {path}"))?;
++    // fork: the fs/writeFile RPC creates files at default permissions;
++    // harden the attachment to owner-only. Only when the app-server runs in
++    // this process (local filesystem): for remote or cloud hosts the path is
++    // server-side, so a local chmod would be a no-op at best, or hit an
++    // unrelated local file at worst. Those hosts keep their own permissions
++    // (documented residual). Best effort. See HARDENING.md §3 (P3).
++    #[cfg(unix)]
++    if matches!(
++        app_server.request_handle(),
++        AppServerRequestHandle::InProcess(_)
++    ) {
++        use std::os::unix::fs::PermissionsExt;
++        let _ = std::fs::set_permissions(
++            std::path::Path::new(path.as_str()),
++            std::fs::Permissions::from_mode(0o600),
++        );
++    }
++    Ok(())
+ }
+ 
+ pub(crate) async fn write_approved_plan(
+-- 
+2.98.0
+
