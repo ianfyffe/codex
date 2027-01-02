@@ -48,6 +48,12 @@ jobs:
 
       - name: Build (locked, pinned toolchain)
         working-directory: codex-rs
+        env:
+          # Thin LTO in the release profile OOM-kills rustc on the 15 GB
+          # self-hosted aarch64 runner (final codex-cli link peaked >9.6 GB
+          # anon RSS and exhausted zram swap). Disable LTO uniformly so all
+          # release legs use the same profile and stay within runner memory.
+          CARGO_PROFILE_RELEASE_LTO: "off"
         run: cargo build --locked --release --target ${{ matrix.target }} -p codex-cli
 
       - name: Package + checksum
