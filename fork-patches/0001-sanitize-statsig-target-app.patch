@@ -1,0 +1,60 @@
+From f742c385fd49a18bab7c9cd58454325c1588c754 Mon Sep 17 00:00:00 2001
+From: ifyffe <ifyffe@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 15:43:06 -0500
+Subject: [PATCH 1/3] statsig: replace anomalous target_app label with
+ "codex-cli"
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The upstream tree carries target_app = "PUBLIC-EVERYTHING-LEAKS-codex-cli"
+(core/src/statsig.rs:128). The value is a free-form Statsig bootstrap
+identity label — inert without the compile-time CODEX_BUNDLED_STATSIG_CLIENT_KEY,
+which reviewed builds never set — but a canary/protest string in a telemetry
+payload is unacceptable in a reviewed fork. Replace with the conventional
+label; update the bootstrap request test expectations to match.
+
+Audit ref: HARDENING.md §2 (P1).
+---
+ codex-rs/backend-client/src/client_request_tests.rs | 4 ++--
+ codex-rs/core/src/statsig.rs                        | 2 +-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/codex-rs/backend-client/src/client_request_tests.rs b/codex-rs/backend-client/src/client_request_tests.rs
+index a175cdff67..098c78bc07 100644
+--- a/codex-rs/backend-client/src/client_request_tests.rs
++++ b/codex-rs/backend-client/src/client_request_tests.rs
+@@ -69,7 +69,7 @@ async fn statsig_bootstrap_uses_chatgpt_auth_and_unwraps_evaluations() -> Result
+         .and(header("authorization", "Bearer test-token"))
+         .and(header("chatgpt-account-id", "test-account"))
+         .and(body_json(serde_json::json!({
+-            "target_app": "PUBLIC-EVERYTHING-LEAKS-codex-cli",
++            "target_app": "codex-cli",
+             "stable_id": "test-install",
+             "app_version": "1.0",
+             "locale": "en-US",
+@@ -92,7 +92,7 @@ async fn statsig_bootstrap_uses_chatgpt_auth_and_unwraps_evaluations() -> Result
+     .with_chatgpt_account_id("test-account");
+     let values = client
+         .statsig_bootstrap(&crate::StatsigBootstrapContext {
+-            target_app: "PUBLIC-EVERYTHING-LEAKS-codex-cli",
++            target_app: "codex-cli",
+             stable_id: "test-install".into(),
+             app_version: "1.0".into(),
+             locale: Some("en-US".into()),
+diff --git a/codex-rs/core/src/statsig.rs b/codex-rs/core/src/statsig.rs
+index 430c9382ed..b1128aa90a 100644
+--- a/codex-rs/core/src/statsig.rs
++++ b/codex-rs/core/src/statsig.rs
+@@ -125,7 +125,7 @@ impl Config {
+             self.chatgpt_base_url.clone(),
+             sdk_key,
+             StatsigBootstrapContext {
+-                target_app: "PUBLIC-EVERYTHING-LEAKS-codex-cli",
++                target_app: "codex-cli",
+                 stable_id,
+                 app_version: env!("CARGO_PKG_VERSION").into(),
+                 locale: sys_locale::get_locale(),
+-- 
+2.98.0
+
