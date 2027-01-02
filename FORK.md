@@ -30,11 +30,11 @@ that never affects the compiled binary.
 
 ## Bumping to a new upstream release
 
-- Weekly CI (`upstream-bump.yml`) finds the newest stable upstream tag, tries
-  the patch series against it, and opens a PR if it applies cleanly or an
-  issue if any patch rejects (a reject = our assumption about upstream moved;
-  that's the review signal).
-- Manual: `scripts/release.sh <new-upstream-tag> 0` (revision resets per base).
+- Manual only: every upstream bump is reviewed before release. Run
+  `scripts/release.sh <new-upstream-tag> 0` (revision resets per base); a patch
+  reject is the review signal that upstream assumptions moved.
+- No automated upstream-bump workflow; upstream workflows are pruned from tag
+  trees (only `.github/workflows/fork-release.yml` is kept).
 
 ## Artifacts & install
 

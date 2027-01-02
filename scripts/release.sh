@@ -21,14 +21,15 @@ if git rev-parse -q --verify "refs/tags/$fork_tag" >/dev/null; then
 fi
 
 # Scaffolding overlay: inert files that must exist in the tagged tree so
-# tag-push events can run our workflows. Never affects the cargo build.
+# tag-push events can run our workflow. Never affects the cargo build.
+# Upstream's workflows are pruned from the tagged tree; only fork-release is
+# kept. Upstream bumps are reviewed manually, not automated.
 overlay_files=(
   FORK.md
   PATCHES.md
   scripts/install.sh
   scripts/release.sh
   .github/workflows/fork-release.yml
-  .github/workflows/upstream-bump.yml
 )
 
 git fetch --depth 1 upstream tag "$upstream_tag"
@@ -55,6 +56,9 @@ git worktree add --detach "$wt" "$upstream_tag"
   # Runs from codex-rs/ where rust-toolchain.toml pins the toolchain.
   (cd codex-rs && cargo metadata --format-version 1 >/dev/null)
 
+  # Drop upstream workflows from the tagged tree; only our release workflow
+  # runs on fork tags.
+  rm -rf .github/workflows
   for f in "${overlay_files[@]}"; do
     mkdir -p "$(dirname "$f")"
     cp "$repo_root/$f" "$f"
