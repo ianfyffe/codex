@@ -35,6 +35,7 @@ jobs:
           fetch-depth: 1
 
       - name: Show pinned toolchain (installs if missing)
+        working-directory: codex-rs
         run: rustup show
 
       - name: Install musl build tools
@@ -42,6 +43,7 @@ jobs:
         run: bash .github/scripts/install-musl-build-tools.sh
 
       - name: Add target
+        working-directory: codex-rs
         run: rustup target add ${{ matrix.target }}
 
       - name: Build (locked, pinned toolchain)
