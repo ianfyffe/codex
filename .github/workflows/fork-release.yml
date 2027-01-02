@@ -22,10 +22,10 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
-            runner: ubuntu-24.04
+            runner: ubuntu-latest
             musl: true
           - target: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-latest
           # Self-hosted review machine (register per FORK.md, label: codex-builder)
           - target: aarch64-unknown-linux-gnu
             runner: [self-hosted, codex-builder]
@@ -79,7 +79,7 @@ jobs:
 
   release:
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
