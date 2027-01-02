@@ -1,0 +1,58 @@
+From 59dc0156d903a61c192c5a30398a02ce46f0b5b9 Mon Sep 17 00:00:00 2001
+From: ifyffe <ifyffe@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 15:43:06 -0500
+Subject: [PATCH 2/3] tui: remove ungated announcement-tip fetch at startup
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The TUI prewarmed a fetch of raw.githubusercontent.com/openai/codex/main/
+announcement_tip.toml on every start with no config gate — the only ungated
+startup egress in the CLI. The announcement lookup already falls back to
+local tips whenever the cache is empty (the offline/fetch-failure path is
+the same code path), so dropping the prewarm call is behavior-preserving
+apart from remote announcements.
+
+prewarm() becomes unreachable; #[allow(dead_code)] keeps the module intact
+so the fetch can be re-gated behind a config key later.
+
+Audit ref: HARDENING.md §2 (P2).
+---
+ codex-rs/tui/src/lib.rs      | 5 ++++-
+ codex-rs/tui/src/tooltips.rs | 4 ++++
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/codex-rs/tui/src/lib.rs b/codex-rs/tui/src/lib.rs
+index ce4c4166a3..01c4d58275 100644
+--- a/codex-rs/tui/src/lib.rs
++++ b/codex-rs/tui/src/lib.rs
+@@ -1296,7 +1296,10 @@ async fn run_ratatui_app(
+     let workload_identity_selected = is_workload_identity_selected();
+     color_eyre::install()?;
+ 
+-    tooltips::announcement::prewarm(initial_config.http_client_factory());
++    // fork: removed the ungated announcement-tip prewarm (raw.githubusercontent.com
++    // GET on every TUI start, no config gate). The lookup falls back to local tips
++    // whenever the cache is empty — the same path as a failed/offline fetch.
++    // See HARDENING.md §2 (P2).
+ 
+     // Forward panic reports through tracing so they appear in the UI status
+     // line, but do not swallow the default/color-eyre panic handler.
+diff --git a/codex-rs/tui/src/tooltips.rs b/codex-rs/tui/src/tooltips.rs
+index 83491b27d7..b7816f6a85 100644
+--- a/codex-rs/tui/src/tooltips.rs
++++ b/codex-rs/tui/src/tooltips.rs
+@@ -185,6 +185,10 @@ pub(crate) mod announcement {
+     const CURRENT_OS: TargetOs = TargetOs::current();
+ 
+     /// Prewarm the cache of the announcement tip.
++    /// fork: unreachable since the startup prewarm call was removed (ungated
++    /// egress). Kept intact with allow(dead_code) so the fetch can be re-gated
++    /// behind a config key later; the lookup path tolerates the empty cache.
++    #[allow(dead_code)]
+     pub(crate) fn prewarm(http_client_factory: HttpClientFactory) {
+         if ANNOUNCEMENT_TIP.get().is_some() {
+             return;
+-- 
+2.98.0
+
